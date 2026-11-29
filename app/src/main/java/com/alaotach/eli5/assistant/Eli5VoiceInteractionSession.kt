@@ -91,13 +91,19 @@ class Eli5VoiceInteractionSession(context: Context) : VoiceInteractionSession(co
 
     private fun processCroppedBitmap(croppedBitmap: Bitmap, localPath: android.graphics.Path?) {
         val preferredLang = SettingsManager.getLanguage(context)
+        val imagePath = OcrHelper.saveCropToCache(context, croppedBitmap)
         OcrHelper.extractText(croppedBitmap, localPath, preferredLang) { extractedText ->
-            if (!extractedText.isNullOrBlank()) {
-                // Launch ExplainOverlayActivity with extracted text
+            val useVision = !imagePath.isNullOrBlank()
+            if (!extractedText.isNullOrBlank() || !imagePath.isNullOrBlank()) {
+                // Launch ExplainOverlayActivity with extracted text and/or cropped image for Vision
                 val intent = Intent(context, ExplainOverlayActivity::class.java).apply {
-                    putExtra(ExplainOverlayActivity.EXTRA_TEXT, extractedText)
+                    putExtra(ExplainOverlayActivity.EXTRA_TEXT, extractedText.orEmpty())
                     putExtra(ExplainOverlayActivity.EXTRA_MODE, SettingsManager.getDefaultMode(context))
                     putExtra(ExplainOverlayActivity.EXTRA_IS_SNIP, true)
+                    if (!imagePath.isNullOrBlank()) {
+                        putExtra(ExplainOverlayActivity.EXTRA_IMAGE_PATH, imagePath)
+                        putExtra(ExplainOverlayActivity.EXTRA_USE_VISION, useVision)
+                    }
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 }
                 context.startActivity(intent)
@@ -105,7 +111,7 @@ class Eli5VoiceInteractionSession(context: Context) : VoiceInteractionSession(co
             } else {
                 Toast.makeText(
                     context,
-                    "No text found. Circle closer to the text.",
+                    "Could not capture selection. Try circling again.",
                     Toast.LENGTH_SHORT
                 ).show()
                 selectionView.resetSelection()

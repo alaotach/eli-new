@@ -147,19 +147,25 @@ class CircleSnipActivity : ComponentActivity() {
 
     private fun processCroppedBitmap(croppedBitmap: Bitmap, localPath: android.graphics.Path?) {
         val preferredLang = SettingsManager.getLanguage(this)
+        val imagePath = OcrHelper.saveCropToCache(this, croppedBitmap)
         OcrHelper.extractText(croppedBitmap, localPath, preferredLang) { extractedText ->
-            if (!extractedText.isNullOrBlank()) {
+            val useVision = !imagePath.isNullOrBlank()
+            if (!extractedText.isNullOrBlank() || !imagePath.isNullOrBlank()) {
                 val intent = Intent(this, ExplainOverlayActivity::class.java).apply {
-                    putExtra(ExplainOverlayActivity.EXTRA_TEXT, extractedText)
+                    putExtra(ExplainOverlayActivity.EXTRA_TEXT, extractedText.orEmpty())
                     putExtra(ExplainOverlayActivity.EXTRA_MODE, SettingsManager.getDefaultMode(this@CircleSnipActivity))
                     putExtra(ExplainOverlayActivity.EXTRA_IS_SNIP, true)
+                    if (!imagePath.isNullOrBlank()) {
+                        putExtra(ExplainOverlayActivity.EXTRA_IMAGE_PATH, imagePath)
+                        putExtra(ExplainOverlayActivity.EXTRA_USE_VISION, useVision)
+                    }
                 }
                 startActivity(intent)
                 // Keep CircleSnipActivity active underneath so the explanation overlay appears over the demo screen!
             } else {
                 Toast.makeText(
                     this,
-                    "No text found. Try circling around the demo text cards.",
+                    "Could not read selection. Try circling again.",
                     Toast.LENGTH_SHORT
                 ).show()
                 selectionView.resetSelection()

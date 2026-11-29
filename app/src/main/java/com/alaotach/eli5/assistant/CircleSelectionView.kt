@@ -1,17 +1,21 @@
 package com.alaotach.eli5.assistant
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Vibrator
@@ -23,6 +27,8 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.alaotach.eli5.R
@@ -99,6 +105,103 @@ class CircleSelectionView @JvmOverloads constructor(
         style = Paint.Style.FILL
         color = Color.parseColor("#4D8B5CF6")
     }
+
+    // Circle to Search Comet Trail + Rainbow Bracketed Box
+    private val trailColor = Color.parseColor("#4C8DF6")      // thin blue line
+    private val cometColor = Color.parseColor("#DAD6FF")      // soft lavender-white head
+    private val tailPoints = 26                                // length of comet tail
+    private val headWidth = 16f * dp
+    private val tailWidth = 2f * dp
+    private val lineWidth = 3f * dp
+    private val boxRadius = 22f * dp
+    private val bracketArm = 16f * dp
+    private val bracketWidth = 3.5f * dp
+    private val boxPadding = 14f * dp
+    private val minBox = 96f * dp
+
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = lineWidth
+        color = trailColor
+    }
+    private val cometPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val boxDimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+    private val rainbowBlurFilter = android.graphics.BlurMaskFilter(14f * dp, android.graphics.BlurMaskFilter.Blur.NORMAL)
+    private val cometBlurFilter = android.graphics.BlurMaskFilter(10f * dp, android.graphics.BlurMaskFilter.Blur.NORMAL)
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = bracketWidth
+        color = Color.WHITE
+    }
+
+    // Sweep starts at 3 o'clock and runs clockwise:
+    // right = yellow, bottom = green, left = blue, top-right = red/orange
+    private val sweep = SweepGradient(
+        0f, 0f,
+        intArrayOf(
+            Color.parseColor("#FBBC05"), // right (yellow)
+            Color.parseColor("#34A853"), // bottom (green)
+            Color.parseColor("#22D3C5"), // bottom-left (teal)
+            Color.parseColor("#4285F4"), // left (blue)
+            Color.parseColor("#4285F4"), // top-left (blue)
+            Color.parseColor("#EA4335"), // top-right (red)
+            Color.parseColor("#F97316"), // right-top (orange)
+            Color.parseColor("#FBBC05")  // back to yellow
+        ),
+        floatArrayOf(0f, 0.25f, 0.38f, 0.5f, 0.7f, 0.86f, 0.94f, 1f)
+    )
+    private val sweepMatrix = Matrix()
+
+    private val finalBox = RectF()
+    private val box = RectF()
+    private val trailDrawPath = Path()
+    private val dimPath = Path()
+    private val bracketPath = Path()
+
+    private var snapProgress = 0f
+    private var trailAlpha = 1f
+    private var boxAlpha = 0f
+    private var dimAlpha = 0f
+    private var snapAnimator: ValueAnimator? = null
+
+    // Circle to Search Sparkling Particle Trail
+    private data class TrailParticle(
+        var x: Float,
+        var y: Float,
+        val vx: Float,
+        val vy: Float,
+        val radius: Float,
+        val isStar: Boolean,
+        val color: Int,
+        var life: Float,
+        val maxLife: Float
+    )
+
+    private val particles = mutableListOf<TrailParticle>()
+    private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val tipGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val particlePalette = intArrayOf(
+        Color.WHITE,
+        Color.parseColor("#E0E7FF"),
+        Color.parseColor("#DDD6FE"),
+        Color.parseColor("#93C5FD"),
+        Color.parseColor("#C4B5FD")
+    )
 
     // Background Dimming Scrim
     private val dimPaint = Paint().apply {
@@ -214,11 +317,17 @@ class CircleSelectionView @JvmOverloads constructor(
     }
 
     fun resetSelection() {
+        snapAnimator?.cancel()
         isAnalyzing = false
         isCircleGesture = false
         touchPath.reset()
         touchPoints.clear()
+        particles.clear()
         selectionRect = null
+        snapProgress = 0f
+        trailAlpha = 1f
+        boxAlpha = 0f
+        dimAlpha = 0f
         minX = Float.MAX_VALUE
         minY = Float.MAX_VALUE
         maxX = Float.MIN_VALUE
@@ -361,17 +470,31 @@ class CircleSelectionView @JvmOverloads constructor(
                 maxX = x
                 maxY = y
                 hasDrawn = true
+                spawnParticles(x, y, count = 4)
                 triggerHaptic(0)
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (isInteractingWithPill) return true
+                if (isInteractingWithPill || isAnalyzing) return true
+
+                for (i in 0 until event.historySize) {
+                    val hx = event.getHistoricalX(i)
+                    val hy = event.getHistoricalY(i)
+                    touchPath.quadTo(lastX, lastY, (hx + lastX) / 2, (hy + lastY) / 2)
+                    touchPoints.add(PointF(hx, hy))
+                    lastX = hx
+                    lastY = hy
+                    minX = min(minX, hx)
+                    minY = min(minY, hy)
+                    maxX = max(maxX, hx)
+                    maxY = max(maxY, hy)
+                }
 
                 val dx = kotlin.math.abs(x - lastX)
                 val dy = kotlin.math.abs(y - lastY)
-                if (dx >= 4f || dy >= 4f) {
+                if (dx >= 2f || dy >= 2f) {
                     touchPath.quadTo(lastX, lastY, (x + lastX) / 2, (y + lastY) / 2)
                     touchPoints.add(PointF(x, y))
                     lastX = x
@@ -382,8 +505,9 @@ class CircleSelectionView @JvmOverloads constructor(
                     maxX = max(maxX, x)
                     maxY = max(maxY, y)
 
-                    invalidate()
+                    spawnParticles(x, y, count = 2)
                 }
+                invalidate()
                 return true
             }
 
@@ -420,13 +544,13 @@ class CircleSelectionView @JvmOverloads constructor(
                     return true
                 }
 
-                // Add margin around selected area
-                val margin = 20f * dp
-                val left = max(0f, minX - margin)
-                val top = max(0f, minY - margin)
-                val right = min(width.toFloat(), maxX + margin)
-                val bottom = min(height.toFloat(), maxY + margin)
-                selectionRect = RectF(left, top, right, bottom)
+                // Compute final rounded box bounds with padding & minimum box size
+                finalBox.set(minX, minY, maxX, maxY)
+                finalBox.inset(-boxPadding, -boxPadding)
+                if (finalBox.width() < minBox) finalBox.inset(-(minBox - finalBox.width()) / 2f, 0f)
+                if (finalBox.height() < minBox) finalBox.inset(0f, -(minBox - finalBox.height()) / 2f)
+                finalBox.intersect(0f, 0f, width.toFloat(), height.toFloat())
+                selectionRect = RectF(finalBox)
 
                 val startPt = touchPoints.first()
                 val endPt = touchPoints.last()
@@ -436,11 +560,31 @@ class CircleSelectionView @JvmOverloads constructor(
                 isAnalyzing = true
                 pulseAnimator?.start()
                 triggerHaptic(1)
-                invalidate()
 
-                postDelayed({
-                    completeSelection(selectionRect!!)
-                }, 150)
+                val overshoot = OvershootInterpolator(1.4f)
+                val decel = DecelerateInterpolator(1.6f)
+                snapAnimator?.cancel()
+                snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 460
+                    addUpdateListener { anim ->
+                        val p = anim.animatedFraction
+                        snapProgress = overshoot.getInterpolation(p)
+                        trailAlpha = 1f - decel.getInterpolation(min(1f, p * 2.2f))
+                        boxAlpha = min(1f, p * 3f)
+                        dimAlpha = decel.getInterpolation(p)
+                        updateBox()
+                        invalidate()
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            trailAlpha = 0f
+                            updateBox()
+                            invalidate()
+                            completeSelection(RectF(finalBox))
+                        }
+                    })
+                    start()
+                }
                 return true
             }
 
@@ -557,42 +701,132 @@ class CircleSelectionView @JvmOverloads constructor(
             }
         }
 
-        // 3. Dim the background with subtle scrim during circle selection
-        if (hasDrawn && touchPoints.size > 2) {
-            canvas.save()
-            val closedPath = Path(touchPath).apply { close() }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                canvas.clipOutPath(closedPath)
-            } else {
-                @Suppress("DEPRECATION")
-                canvas.clipPath(closedPath, Region.Op.DIFFERENCE)
-            }
-            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
-            canvas.restore()
-        } else if (!isShowingTranslation) {
+        // 3. Draw Circle-to-Search comet trail (fades on release) & rainbow-glow bracketed box
+        if (!isAnalyzing && !isShowingTranslation) {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
         }
-
-        // 4. Draw signature ELI5 glowing stroke & touch orb
-        if (hasDrawn && !touchPath.isEmpty) {
-            val alphaGlow = if (isAnalyzing) pulseAlpha else 180
-            outerGlowPaint.alpha = alphaGlow
-            canvas.drawPath(touchPath, outerGlowPaint)
-
-            coreLinePaint.alpha = if (isAnalyzing) pulseAlpha else 255
-            canvas.drawPath(touchPath, coreLinePaint)
-
-            // Draw start-point handle orb
-            val firstPt = touchPoints.firstOrNull()
-            if (firstPt != null) {
-                orbGlowPaint.alpha = alphaGlow
-                canvas.drawCircle(firstPt.x, firstPt.y, 14f * dp, orbGlowPaint)
-                canvas.drawCircle(firstPt.x, firstPt.y, 7f * dp, orbCorePaint)
-            }
+        if (hasDrawn && trailAlpha > 0.01f) {
+            drawCometTrail(canvas)
+            drawSparkleParticles(canvas)
+        }
+        if (isAnalyzing && boxAlpha > 0.01f) {
+            drawRainbowBox(canvas)
         }
 
-        // 5. Draw the ELI5 Floating Island Header Pill
+        // 4. Draw the ELI5 Floating Island Header Pill
         drawInstructionPill(canvas)
+    }
+
+    private fun updateBox() {
+        val s = 0.8f + 0.2f * snapProgress
+        val cx = finalBox.centerX()
+        val cy = finalBox.centerY()
+        val hw = finalBox.width() / 2f * s
+        val hh = finalBox.height() / 2f * s
+        box.set(cx - hw, cy - hh, cx + hw, cy + hh)
+    }
+
+    private fun drawCometTrail(c: Canvas) {
+        val n = touchPoints.size
+        if (n < 2) return
+
+        // Thin blue line along the whole stroke (smoothed with midpoint quads)
+        trailDrawPath.reset()
+        trailDrawPath.moveTo(touchPoints[0].x, touchPoints[0].y)
+        for (i in 1 until n - 1) {
+            val mx = (touchPoints[i].x + touchPoints[i + 1].x) / 2f
+            val my = (touchPoints[i].y + touchPoints[i + 1].y) / 2f
+            trailDrawPath.quadTo(touchPoints[i].x, touchPoints[i].y, mx, my)
+        }
+        trailDrawPath.lineTo(touchPoints[n - 1].x, touchPoints[n - 1].y)
+        linePaint.alpha = (255 * trailAlpha).toInt()
+        c.drawPath(trailDrawPath, linePaint)
+
+        // Comet tail: width + brightness grow towards the finger
+        val start = max(0, n - tailPoints)
+        val count = n - 1 - start
+        if (count < 1) return
+        for (i in start until n - 1) {
+            val t = (i - start + 1).toFloat() / count           // 0 tail -> 1 head
+            val e = t * t * (3f - 2f * t)                       // smoothstep
+            val w = tailWidth + (headWidth - tailWidth) * e
+            val col = blend(trailColor, cometColor, e)
+
+            // Smooth Gaussian outer glow
+            cometPaint.color = col
+            cometPaint.maskFilter = cometBlurFilter
+            cometPaint.alpha = (255 * 0.42f * e * trailAlpha).toInt()
+            cometPaint.strokeWidth = w * 1.45f
+            c.drawLine(touchPoints[i].x, touchPoints[i].y, touchPoints[i + 1].x, touchPoints[i + 1].y, cometPaint)
+
+            // Crisp luminous core
+            cometPaint.maskFilter = null
+            cometPaint.alpha = (255 * (0.3f + 0.7f * e) * trailAlpha).toInt()
+            cometPaint.strokeWidth = w * 0.7f
+            c.drawLine(touchPoints[i].x, touchPoints[i].y, touchPoints[i + 1].x, touchPoints[i + 1].y, cometPaint)
+        }
+    }
+
+    private fun drawRainbowBox(c: Canvas) {
+        // Dim everything outside the box
+        dimPath.reset()
+        dimPath.fillType = Path.FillType.EVEN_ODD
+        dimPath.addRect(0f, 0f, width.toFloat(), height.toFloat(), Path.Direction.CW)
+        dimPath.addRoundRect(box, boxRadius, boxRadius, Path.Direction.CW)
+        boxDimPaint.alpha = (255 * 0.62f * dimAlpha).toInt()
+        c.drawPath(dimPath, boxDimPaint)
+
+        // Smooth Gaussian rainbow glow + crisp inner rainbow ring (no stepped banding)
+        sweepMatrix.setTranslate(box.centerX(), box.centerY())
+        sweep.setLocalMatrix(sweepMatrix)
+        glowPaint.shader = sweep
+
+        glowPaint.maskFilter = rainbowBlurFilter
+        glowPaint.strokeWidth = 14f * dp
+        glowPaint.alpha = (255 * 0.75f * boxAlpha).toInt()
+        c.drawRoundRect(box, boxRadius, boxRadius, glowPaint)
+
+        glowPaint.maskFilter = null
+        glowPaint.strokeWidth = 3.5f * dp
+        glowPaint.alpha = (255 * 0.95f * boxAlpha).toInt()
+        c.drawRoundRect(box, boxRadius, boxRadius, glowPaint)
+
+        // White corner brackets
+        bracketPaint.alpha = (255 * boxAlpha).toInt()
+        bracketPath.reset()
+        val r = boxRadius
+        val a = bracketArm
+        val d = 2f * r
+        // top-left
+        bracketPath.moveTo(box.left, box.top + r + a)
+        bracketPath.lineTo(box.left, box.top + r)
+        bracketPath.arcTo(box.left, box.top, box.left + d, box.top + d, 180f, 90f, false)
+        bracketPath.lineTo(box.left + r + a, box.top)
+        // top-right
+        bracketPath.moveTo(box.right - r - a, box.top)
+        bracketPath.lineTo(box.right - r, box.top)
+        bracketPath.arcTo(box.right - d, box.top, box.right, box.top + d, 270f, 90f, false)
+        bracketPath.lineTo(box.right, box.top + r + a)
+        // bottom-right
+        bracketPath.moveTo(box.right, box.bottom - r - a)
+        bracketPath.lineTo(box.right, box.bottom - r)
+        bracketPath.arcTo(box.right - d, box.bottom - d, box.right, box.bottom, 0f, 90f, false)
+        bracketPath.lineTo(box.right - r - a, box.bottom)
+        // bottom-left
+        bracketPath.moveTo(box.left + r + a, box.bottom)
+        bracketPath.lineTo(box.left + r, box.bottom)
+        bracketPath.arcTo(box.left, box.bottom - d, box.left + d, box.bottom, 90f, 90f, false)
+        bracketPath.lineTo(box.left, box.bottom - r - a)
+        c.drawPath(bracketPath, bracketPaint)
+    }
+
+    private fun blend(a: Int, b: Int, t: Float): Int {
+        val k = t.coerceIn(0f, 1f)
+        return Color.rgb(
+            (Color.red(a) + (Color.red(b) - Color.red(a)) * k).toInt(),
+            (Color.green(a) + (Color.green(b) - Color.green(a)) * k).toInt(),
+            (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * k).toInt()
+        )
     }
 
     private fun drawInstructionPill(canvas: Canvas) {
@@ -742,8 +976,108 @@ class CircleSelectionView @JvmOverloads constructor(
         }
     }
 
+    private fun spawnParticles(cx: Float, cy: Float, count: Int) {
+        if (particles.size > 90) return
+        repeat(count) {
+            val angle = Math.random() * Math.PI * 2
+            val speed = (0.4f + Math.random().toFloat() * 1.4f) * dp
+            val spread = (Math.random().toFloat() * 10f) * dp
+            particles.add(
+                TrailParticle(
+                    x = cx + (kotlin.math.cos(angle) * spread).toFloat(),
+                    y = cy + (kotlin.math.sin(angle) * spread).toFloat(),
+                    vx = (kotlin.math.cos(angle) * speed).toFloat(),
+                    vy = (kotlin.math.sin(angle) * speed).toFloat(),
+                    radius = (2.2f + Math.random().toFloat() * 3.8f) * dp,
+                    isStar = Math.random() < 0.45,
+                    color = particlePalette[(Math.random() * particlePalette.size).toInt()],
+                    life = 1f,
+                    maxLife = 1f
+                )
+            )
+        }
+    }
+
+    private fun drawSparkleParticles(canvas: Canvas) {
+        if (particles.isEmpty()) return
+        val iter = particles.iterator()
+        while (iter.hasNext()) {
+            val p = iter.next()
+            p.x += p.vx
+            p.y += p.vy
+            p.life -= 0.045f
+            if (p.life <= 0f) {
+                iter.remove()
+                continue
+            }
+
+            val alpha = (p.life * 240).toInt().coerceIn(0, 255)
+            particlePaint.color = p.color
+            particlePaint.alpha = alpha
+
+            val r = p.radius * (0.45f + 0.55f * p.life)
+            if (p.isStar) {
+                // Crisp 4-point diamond star sparkle
+                val inner = r * 0.28f
+                val star = Path().apply {
+                    moveTo(p.x, p.y - r)
+                    lineTo(p.x + inner, p.y - inner)
+                    lineTo(p.x + r, p.y)
+                    lineTo(p.x + inner, p.y + inner)
+                    lineTo(p.x, p.y + r)
+                    lineTo(p.x - inner, p.y + inner)
+                    lineTo(p.x - r, p.y)
+                    lineTo(p.x - inner, p.y - inner)
+                    close()
+                }
+                canvas.drawPath(star, particlePaint)
+            } else {
+                canvas.drawCircle(p.x, p.y, r * 0.65f, particlePaint)
+            }
+        }
+        if (particles.isNotEmpty() && !isAnalyzing) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun drawCropCornerBrackets(canvas: Canvas, rect: RectF, cornerRadius: Float, alpha: Int) {
+        val arm = min(22f * dp, min(rect.width(), rect.height()) * 0.25f)
+        val r = min(cornerRadius, arm * 0.8f)
+
+        coreLinePaint.alpha = alpha
+        coreLinePaint.strokeWidth = 3.5f * dp
+
+        val bracketPath = Path().apply {
+            // Top-left
+            moveTo(rect.left, rect.top + arm)
+            lineTo(rect.left, rect.top + r)
+            quadTo(rect.left, rect.top, rect.left + r, rect.top)
+            lineTo(rect.left + arm, rect.top)
+
+            // Top-right
+            moveTo(rect.right - arm, rect.top)
+            lineTo(rect.right - r, rect.top)
+            quadTo(rect.right, rect.top, rect.right, rect.top + r)
+            lineTo(rect.right, rect.top + arm)
+
+            // Bottom-right
+            moveTo(rect.right, rect.bottom - arm)
+            lineTo(rect.right, rect.bottom - r)
+            quadTo(rect.right, rect.bottom, rect.right - r, rect.bottom)
+            lineTo(rect.right - arm, rect.bottom)
+
+            // Bottom-left
+            moveTo(rect.left + arm, rect.bottom)
+            lineTo(rect.left + r, rect.bottom)
+            quadTo(rect.left, rect.bottom, rect.left, rect.bottom - r)
+            lineTo(rect.left, rect.bottom - arm)
+        }
+        canvas.drawPath(bracketPath, coreLinePaint)
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         pulseAnimator?.cancel()
+        snapAnimator?.cancel()
     }
 }

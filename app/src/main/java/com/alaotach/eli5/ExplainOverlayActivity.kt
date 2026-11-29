@@ -53,6 +53,8 @@ class ExplainOverlayActivity : Activity() {
         const val EXTRA_RESULT = "extra_result"
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_IS_SNIP = "extra_is_snip"
+        const val EXTRA_IMAGE_PATH = "extra_image_path"
+        const val EXTRA_USE_VISION = "extra_use_vision"
     }
 
     private lateinit var bottomSheetDialog: BottomSheetDialog
@@ -65,6 +67,11 @@ class ExplainOverlayActivity : Activity() {
     private var footerChipsRow: LinearLayout? = null
 
     private var isFromSnip: Boolean = false
+    private var snipImagePath: String? = null
+    private var useImageVision: Boolean = false
+    private var cachedImageBase64: String? = null
+    private var visionToggleChip: TextView? = null
+    private var snipContextTitleTv: TextView? = null
 
     private var currentJob: Job? = null
     private var typewriterJob: Job? = null
@@ -140,12 +147,14 @@ class ExplainOverlayActivity : Activity() {
         setContentView(root)
 
         originalSelectedText = intent?.getStringExtra(EXTRA_TEXT) ?: ""
-        if (originalSelectedText.isBlank()) {
+        isFromSnip = intent?.getBooleanExtra(EXTRA_IS_SNIP, false) ?: false
+        snipImagePath = intent?.getStringExtra(EXTRA_IMAGE_PATH)
+        useImageVision = intent?.getBooleanExtra(EXTRA_USE_VISION, !snipImagePath.isNullOrBlank()) ?: !snipImagePath.isNullOrBlank()
+
+        if (originalSelectedText.isBlank() && snipImagePath.isNullOrBlank()) {
             finish()
             return
         }
-
-        isFromSnip = intent?.getBooleanExtra(EXTRA_IS_SNIP, false) ?: false
 
         val cachedResult = intent?.getStringExtra(EXTRA_RESULT)
         val initialMode = intent?.getStringExtra(EXTRA_MODE)
@@ -252,7 +261,9 @@ class ExplainOverlayActivity : Activity() {
         currentJob?.cancel()
         typewriterJob?.cancel()
 
-        val cacheKey = "$mode:$language" + if (extraModifier.isNullOrEmpty()) "" else ":$extraModifier"
+        val cacheKey = "$mode:$language" +
+            (if (useImageVision) ":vision" else "") +
+            (if (extraModifier.isNullOrEmpty()) "" else ":$extraModifier")
 
         AnalyticsManager.logExplainRequest(this, mode, language, isFromSnip, originalSelectedText.length)
 
@@ -336,9 +347,10 @@ class ExplainOverlayActivity : Activity() {
                         tv.alpha = 1.0f
                     }
                     AnalyticsManager.logExplainSuccess(this@ExplainOverlayActivity, mode, language, isCached = false)
+                    val historyTitle = originalSelectedText.ifBlank { "[Visual Search]" }
                     HistoryManager.saveItem(
                         this@ExplainOverlayActivity,
-                        HistoryItem(System.currentTimeMillis(), originalSelectedText, explanation, mode)
+                        HistoryItem(System.currentTimeMillis(), historyTitle, explanation, mode)
                     )
                 }
             }
@@ -351,14 +363,24 @@ class ExplainOverlayActivity : Activity() {
         language: String,
         extraModifier: String?,
         onChunk: suspend (String) -> Unit
-    ): String = ExplainRepository.fetchExplanation(
-        text = text,
-        mode = mode,
-        language = language,
-        extraModifier = extraModifier,
-        isFromSnip = isFromSnip,
-        onChunk = onChunk
-    )
+    ): String {
+        val imageBase64 = if (useImageVision && !snipImagePath.isNullOrBlank()) {
+            cachedImageBase64 ?: withContext(Dispatchers.IO) {
+                com.alaotach.eli5.assistant.OcrHelper.encodeImageFileToBase64(snipImagePath)
+            }?.also { cachedImageBase64 = it }
+        } else {
+            null
+        }
+        return ExplainRepository.fetchExplanation(
+            text = text,
+            mode = mode,
+            language = language,
+            extraModifier = extraModifier,
+            isFromSnip = isFromSnip,
+            imageBase64 = imageBase64,
+            onChunk = onChunk
+        )
+    }
 
     private fun showBottomSheet() {
         // Haptic feedback
@@ -530,17 +552,107 @@ class ExplainOverlayActivity : Activity() {
         headerRow.addView(closeBtn)
         root.addView(headerRow)
 
-        // 3. Selected text preview (One line, truncated in muted gray)
+        // 3. Selected text / Visual Circle-to-Search preview pill
         val previewClean = originalSelectedText.replace('\n', ' ').trim()
-        val previewTv = TextView(this).apply {
-            text = "\"$previewClean\""
-            setTextColor(textMutedColor)
-            textSize = 13.0f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, 0, 0, (dp * 10).toInt())
+        val thumbBitmap = snipImagePath?.let { path ->
+            try { android.graphics.BitmapFactory.decodeFile(path) } catch (_: Exception) { null }
         }
-        root.addView(previewTv)
+
+        if (isFromSnip && thumbBitmap != null) {
+            val snipPill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(contentBoxBgColor)
+                    cornerRadius = 14 * dp
+                    setStroke((dp * 1.0f).toInt(), purpleBorderColor)
+                }
+                setPadding((dp * 8).toInt(), (dp * 8).toInt(), (dp * 10).toInt(), (dp * 8).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (dp * 10).toInt()
+                }
+            }
+
+            val thumbIv = ImageView(this).apply {
+                setImageBitmap(thumbBitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = GradientDrawable().apply {
+                    cornerRadius = 10 * dp
+                }
+                clipToOutline = true
+                layoutParams = LinearLayout.LayoutParams((dp * 44).toInt(), (dp * 44).toInt()).apply {
+                    marginEnd = (dp * 10).toInt()
+                }
+            }
+            snipPill.addView(thumbIv)
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f).apply {
+                    marginEnd = (dp * 8).toInt()
+                }
+            }
+            snipContextTitleTv = TextView(this).apply {
+                text = when {
+                    useImageVision && previewClean.isNotEmpty() -> "Visual + Text Search"
+                    useImageVision -> "Visual Search"
+                    else -> "Circled Selection"
+                }
+                setTextColor(textPrimaryColor)
+                textSize = 13.0f
+                setTypeface(typeface, Typeface.BOLD)
+            }
+            val snipSubTv = TextView(this).apply {
+                text = if (previewClean.isNotEmpty()) "\"$previewClean\"" else "Explaining using circled image"
+                setTextColor(textMutedColor)
+                textSize = 12.0f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            textCol.addView(snipContextTitleTv)
+            textCol.addView(snipSubTv)
+            snipPill.addView(textCol)
+
+            // Allow user to toggle Image Vision on/off anytime when OCR text is also present
+            if (previewClean.isNotEmpty()) {
+                visionToggleChip = TextView(this).apply {
+                    text = if (useImageVision) "Image On" else "+ Image"
+                    textSize = 11.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(if (useImageVision) Color.WHITE else purpleAccent)
+                    background = GradientDrawable().apply {
+                        setColor(if (useImageVision) purpleAccent else Color.TRANSPARENT)
+                        cornerRadius = 12 * dp
+                        setStroke((dp * 1.0f).toInt(), purpleAccent)
+                    }
+                    setPadding((dp * 10).toInt(), (dp * 5).toInt(), (dp * 10).toInt(), (dp * 5).toInt())
+                    setOnClickListener {
+                        useImageVision = !useImageVision
+                        text = if (useImageVision) "Image On" else "+ Image"
+                        setTextColor(if (useImageVision) Color.WHITE else purpleAccent)
+                        (background as? GradientDrawable)?.setColor(if (useImageVision) purpleAccent else Color.TRANSPARENT)
+                        snipContextTitleTv?.text = if (useImageVision) "Visual + Text Search" else "Circled Selection"
+                        requestExplanation(currentActiveMode, currentActiveLanguage)
+                    }
+                }
+                snipPill.addView(visionToggleChip)
+            }
+
+            root.addView(snipPill)
+        } else {
+            val previewTv = TextView(this).apply {
+                text = "\"$previewClean\""
+                setTextColor(textMutedColor)
+                textSize = 13.0f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 0, 0, (dp * 10).toInt())
+            }
+            root.addView(previewTv)
+        }
 
         // Notice if text was truncated (>600 chars)
         if (originalSelectedText.length > 600) {

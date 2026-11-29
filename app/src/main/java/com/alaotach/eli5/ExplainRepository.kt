@@ -18,6 +18,7 @@ object ExplainRepository {
         language: String = "English",
         extraModifier: String? = null,
         isFromSnip: Boolean = false,
+        imageBase64: String? = null,
         onChunk: suspend (String) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
         try {
@@ -57,7 +58,13 @@ object ExplainRepository {
                 }
 
                 var promptText = text
-                if (isFromSnip) {
+                if (isFromSnip && !imageBase64.isNullOrBlank()) {
+                    val ocrSection = if (text.isNotBlank()) "\n\nDetected text in selection:\n$text" else ""
+                    promptText = """
+                        [Context: The user circled this region on their mobile screen using Circle to Search.]
+                        [Instruction: Examine the attached image carefully (along with any detected text below). Identify and explain what is shown—whether it is an illustration, character, icon, meme, UI widget, product, diagram, or short text fragment. Focus on the main subject inside the selection and explain it clearly and helpfully.]$ocrSection
+                    """.trimIndent()
+                } else if (isFromSnip) {
                     promptText = """
                         [Context: The user selected this text by circling/snipping on their mobile screen.]
                         [Instruction: Focus exclusively on explaining the central entity, concept, punchline, jargon, or question the user circled. Disregard any peripheral timestamps, battery/status text, buttons, or accidental edge clippings. Give a clear, direct, and insightful explanation.]
@@ -78,6 +85,9 @@ object ExplainRepository {
                     put("text", promptText)
                     put("mode", resolvedMode)
                     put("language", language)
+                    if (!imageBase64.isNullOrBlank()) {
+                        put("image", "data:image/jpeg;base64,$imageBase64")
+                    }
                 }
             }
 

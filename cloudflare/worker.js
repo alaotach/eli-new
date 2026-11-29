@@ -100,10 +100,18 @@ export default {
       }
 
       // Build payload for AI provider with streaming enabled
+      const imageUrl = body.image || body.image_url || "";
+      const messageContent = imageUrl
+        ? [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: imageUrl } }
+          ]
+        : prompt;
+
       const aiPayload = {
         model: model,
         stream: true,
-        messages: [{ role: "user", content: prompt }]
+        messages: [{ role: "user", content: messageContent }]
       };
 
       const aiResponse = await fetchWithFallback(apiUrl, apiKey, aiPayload, fallbackOptions);

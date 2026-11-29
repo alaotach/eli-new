@@ -545,4 +545,68 @@ object OcrHelper {
 
         return false
     }
+
+    /**
+     * Determines whether the circled selection lacks sufficient meaningful text
+     * (e.g. an illustration, meme, UI icon, product, or fragmented labels) and
+     * should therefore include the cropped image for Vision-based explanation.
+     */
+    fun shouldUseImageVision(extractedText: String?): Boolean {
+        val trimmed = extractedText?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+
+        val words = trimmed.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (trimmed.length < 24 || words.size < 4) return true
+
+        val nonSpaceChars = trimmed.filter { !it.isWhitespace() }
+        if (nonSpaceChars.isEmpty()) return true
+
+        val letterCount = nonSpaceChars.count { it.isLetter() }
+        val letterRatio = letterCount.toFloat() / nonSpaceChars.length
+        if (letterRatio < 0.45f) return true
+
+        return false
+    }
+
+    /**
+     * Compresses and saves the cropped bitmap to app cache so it can be displayed
+     * as a thumbnail in the bottom sheet and optionally sent to the Vision model.
+     */
+    fun saveCropToCache(context: android.content.Context, bitmap: Bitmap): String? {
+        return try {
+            val scaled = if (bitmap.width > 800 || bitmap.height > 800) {
+                val scale = 800f / maxOf(bitmap.width, bitmap.height)
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * scale).toInt().coerceAtLeast(1),
+                    (bitmap.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                bitmap
+            }
+            val file = java.io.File(context.cacheDir, "eli5_snip_crop.jpg")
+            java.io.FileOutputStream(file).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            }
+            file.absolutePath
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save crop to cache", e)
+            null
+        }
+    }
+
+    /**
+     * Encodes a cached image file to a base64 JPEG string for Vision API payloads.
+     */
+    fun encodeImageFileToBase64(path: String?): String? {
+        if (path.isNullOrBlank()) return null
+        return try {
+            val bytes = java.io.File(path).readBytes()
+            if (bytes.isEmpty()) null else Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to encode cached image", e)
+            null
+        }
+    }
 }
